@@ -11,6 +11,10 @@
 	handle /api/health {
 		respond `{"database":"ok","notice":"Grafana LGTM is not running; open the service's URL"}` 200
 	}
+	# OTLP senders get a retryable error instead of a page.
+	handle /v1/* {
+		respond "Grafana LGTM is not running; open the service's URL to see why" 503
+	}
 	handle {
 		root * /tmp/notice
 		rewrite * /index.html
