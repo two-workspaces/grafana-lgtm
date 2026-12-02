@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Railway start for Grafana LGTM: checks the settings and the memory, makes Grafana
+# need a login, sets retention, then runs the upstream stack behind Caddy on $PORT.
+set -uo pipefail
+
+export PORT="${PORT:-8080}"
+log() { echo "railway-start: $*"; }
+
+# Anything that would make the stack crash-loop or run unprotected gets this page
+# instead: a 200 on every path, so the deploy stays up and the owner can read why.
+notice() {
+	local title=$1 body=$2
+	log "$title. $body"
+	mkdir -p /tmp/notice
+	cat >/tmp/notice/index.html <<PAGE
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Grafana LGTM: ${title}</title>
+<body style="font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:4em auto;padding:0 1em">
+<h1>${title}</h1>
+<p>${body}</p>
+<p>Nothing was started, and the data on the volume is untouched.</p>
+</body>
+PAGE
+	exec caddy run --config /etc/caddy/notice.Caddyfile --adapter caddyfile
+}
+
+case "$PORT" in 3000 | 3100 | 3200 | 4040 | 4317 | 4318 | 4417 | 4418 | 7947 | 8888 | 9090 | 9096 | 9097 | 13133)
+	export PORT=8080
+	notice "PORT is taken" "PORT is set to a port the stack itself uses inside the container. Set the service variable <b>PORT</b> back to <code>8080</code> and redeploy." ;;
+esac
+
+# Memory: six servers run in this one container (Grafana, Prometheus, Loki, Tempo,
+# Pyroscope and the OpenTelemetry Collector). Under the floor they are killed for
+# memory over and over, which Railway shows as a crash loop.
+# MEMORY_CHECK=false skips this, for anyone who wants to try a smaller limit anyway.
+MIN_MB=900
+limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+[ "${MEMORY_CHECK:-true}" = "false" ] && limit=0
+case "$limit" in '' | max | *[!0-9]*) limit=0 ;; esac
+if [ "$limit" -gt 0 ] && [ "$limit" -lt $((MIN_MB * 1000 * 1000)) ]; then
+	mb=$((limit / 1048576))
+	notice "Grafana LGTM needs 1 GB of memory" "This service is limited to ${mb} MB. Grafana LGTM runs six servers in one container (Grafana, Prometheus, Loki, Tempo, Pyroscope and an OpenTelemetry Collector), which need more than that. On Railway, open the service's <b>Settings &gt; Resources</b>, set memory to at least 1 GB (the Free plan stops at 0.5 GB), and redeploy."
+fi
+
+# Grafana's admin login. Upstream defaults to admin/admin and an anonymous Admin role.
+export GF_SECURITY_ADMIN_USER="${GF_SECURITY_ADMIN_USER:-admin}"
+pw="${GF_SECURITY_ADMIN_PASSWORD:-}"
+if [ ${#pw} -lt 8 ] || [ "$pw" = "admin" ]; then
+	notice "Set an admin password" "The service variable <b>GF_SECURITY_ADMIN_PASSWORD</b> is empty, shorter than 8 characters or <code>admin</code>, so Grafana would be open to anyone who finds its address. Set it to a long password (the template generates one) and redeploy."
+fi
+tok="${OTLP_TOKEN:-}"
+if [ ${#tok} -lt 16 ] || [[ "$tok" =~ [[:space:]\"] ]]; then
+	notice "Set an OTLP token" "The service variable <b>OTLP_TOKEN</b> is empty, shorter than 16 characters or contains spaces or quotes. It is what senders put in <code>Authorization: Bearer &lt;token&gt;</code> to send telemetry over the public address; without it anyone could write into your data. Set it to a long random value (the template generates one) and redeploy."
+fi
+days="${RETENTION_DAYS:-7}"
+if ! [[ "$days" =~ ^[0-9]+$ ]] || [ "$days" -lt 1 ] || [ "$days" -gt 3650 ]; then
+	notice "RETENTION_DAYS is not a number of days" "The service variable <b>RETENTION_DAYS</b> is <code>${days//</&lt;}</code>. Set it to a whole number of days between 1 and 3650 (the template uses 7) and redeploy."
+fi
+
+export GF_AUTH_ANONYMOUS_ENABLED="${GF_AUTH_ANONYMOUS_ENABLED:-false}"
+# Upstream gives anonymous visitors the Admin role; if someone turns anonymous access
+# on, make it read-only unless they chose a role.
+[ "$GF_AUTH_ANONYMOUS_ENABLED" = "false" ] || export GF_AUTH_ANONYMOUS_ORG_ROLE="${GF_AUTH_ANONYMOUS_ORG_ROLE:-Viewer}"
+export GF_USERS_ALLOW_SIGN_UP="${GF_USERS_ALLOW_SIGN_UP:-false}"
+# Grafana only listens inside the container; Caddy on $PORT is the way in.
+export GF_SERVER_HTTP_ADDR=127.0.0.1 GF_SERVER_HTTP_PORT=3000
+if [ -n "${RAILWAY_PUBLIC_DOMAIN:-}" ]; then
+	export GF_SERVER_ROOT_URL="${GF_SERVER_ROOT_URL:-https://${RAILWAY_PUBLIC_DOMAIN}/}"
+	export GF_SECURITY_COOKIE_SECURE="${GF_SECURITY_COOKIE_SECURE:-true}"
+fi
+export GF_PATHS_DATA=/data/grafana/data GF_PATHS_PLUGINS=/data/grafana/plugins
+# Grafana starts every bundled datasource as its own process (about 25 MB each, 250 MB
+# for the ten this stack doesn't use). Keep them off unless the variable says otherwise;
+# "none" turns them all back on.
+export GF_PLUGINS_DISABLE_PLUGINS="${GF_PLUGINS_DISABLE_PLUGINS:-grafana-postgresql-datasource,mysql,mssql,jaeger,zipkin,opentsdb,stackdriver,elasticsearch,influxdb,cloudwatch,grafana-azure-monitor-datasource}"
+[ "$GF_PLUGINS_DISABLE_PLUGINS" = "none" ] && export GF_PLUGINS_DISABLE_PLUGINS=""
+
+# GF_SECURITY_ADMIN_PASSWORD only counts when Grafana creates its database. Apply a
+# changed variable to the existing admin, so the variable stays the way back in; a
+# password changed in Grafana's UI is kept until the variable changes.
+mkdir -p /data/grafana/data
+marker=/data/grafana/.railway-admin-password
+want=$(printf '%s' "$pw" | sha256sum | cut -d' ' -f1)
+if [ -s /data/grafana/data/grafana.db ] && [ "$(cat "$marker" 2>/dev/null)" != "$want" ]; then
+	log "GF_SECURITY_ADMIN_PASSWORD changed; setting it on the admin user"
+	if (cd /otel-lgtm/grafana && ./bin/grafana cli --homepath /otel-lgtm/grafana admin reset-admin-password --password-from-stdin <<<"$pw" >/dev/null 2>&1); then
+		printf '%s\n' "$want" >"$marker"
+	else
+		log "could not set the admin password; the previous one still works"
+	fi
+else
+	printf '%s\n' "$want" >"$marker"
+fi
+
+# Retention, so the volume doesn't fill up: Prometheus and Tempo default to 15 and 14
+# days, Loki to forever.
+hours=$((days * 24))
+export PROMETHEUS_EXTRA_ARGS="--storage.tsdb.retention.time=${days}d ${PROMETHEUS_EXTRA_ARGS:-}"
+export LOKI_RETENTION_PERIOD="${hours}h"
+export LOKI_EXTRA_ARGS="-config.expand-env=true ${LOKI_EXTRA_ARGS:-}"
+export TEMPO_EXTRA_ARGS="-backend-scheduler.provider.work.compaction.block-retention=${hours}h -backend-worker.compaction.block-retention=${hours}h ${TEMPO_EXTRA_ARGS:-}"
+
+# Railway counts the kernel's cache of files written to the volume as the service's
+# memory, and with no memory pressure it is never freed. Drop it every 15 minutes.
+(while sleep 900; do nice -n 19 drop-file-cache /data || true; done) &
+
+log "starting Grafana LGTM ${LGTM_VERSION:-}: Grafana on port ${PORT}, OTLP/HTTP with the token at /v1/*, ${days}-day retention"
+caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
+caddy_pid=$!
+(cd /otel-lgtm && exec ./run-all.sh "$@") &
+lgtm_pid=$!
+
+stop() {
+	trap - TERM INT
+	kill -TERM "$lgtm_pid" 2>/dev/null
+	wait "$lgtm_pid" 2>/dev/null
+	kill -TERM "$caddy_pid" 2>/dev/null
+	exit 0
+}
+trap stop TERM INT
+# Either Caddy or the stack exiting restarts the container.
+wait -n "$caddy_pid" "$lgtm_pid"
+log "a process exited; stopping"
+kill -TERM "$lgtm_pid" "$caddy_pid" 2>/dev/null
+wait "$lgtm_pid" 2>/dev/null
+exit 1

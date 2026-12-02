@@ -1,0 +1,29 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		trusted_proxies static private_ranges 100.64.0.0/10
+	}
+}
+
+:{$PORT} {
+	# OTLP over HTTP (what OTEL_EXPORTER_OTLP_ENDPOINT=https://<domain> sends to).
+	# The collector has no auth of its own, so the public domain needs the token.
+	@otlp path /v1/traces /v1/metrics /v1/logs /v1development/profiles
+	handle @otlp {
+		@authed header Authorization "Bearer {$OTLP_TOKEN}"
+		handle @authed {
+			reverse_proxy 127.0.0.1:4318
+		}
+		handle {
+			header WWW-Authenticate `Bearer realm="otlp"`
+			respond "Unauthorized: send the header Authorization: Bearer <OTLP_TOKEN>" 401
+		}
+	}
+
+	# Everything else is Grafana, which has its own login.
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}
