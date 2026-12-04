@@ -2,7 +2,7 @@
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/grafana-lgtm?referralCode=sLjDXb&utm_medium=integration&utm_source=button&utm_campaign=grafana-lgtm)
 
-Grafana LGTM is a complete OpenTelemetry backend in one service: **L**oki for logs, **G**rafana for dashboards and exploring, **T**empo for traces and **M**etrics in Prometheus, plus Pyroscope for profiles and an OpenTelemetry Collector in front of them all. Point any OpenTelemetry SDK at it and your traces, logs and metrics show up in Grafana, already linked to each other. This template runs Grafana Labs' official [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) image on Railway with a login, an ingest token and a volume.
+[Grafana LGTM](https://github.com/grafana/docker-otel-lgtm) is a complete OpenTelemetry backend in one service: **L**oki for logs, **G**rafana for dashboards and exploring, **T**empo for traces and **M**etrics in Prometheus, plus Pyroscope for profiles and an OpenTelemetry Collector in front of them all. Point any OpenTelemetry SDK at it and your traces, logs and metrics show up in Grafana, already linked to each other. This template runs Grafana Labs' official [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) image on Railway with a login, an ingest token and a volume.
 
 This is a community template, not made or supported by Grafana Labs.
 
